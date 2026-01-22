@@ -1,0 +1,410 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Simple FNAF2-like Prototype</title>
+<style>
+  html,body { height:100%; margin:0; font-family:system-ui,Segoe UI,Arial; background:#111; color:#eee; }
+  #game { display:flex; height:100vh; gap:12px; padding:12px; box-sizing:border-box; }
+  #canvasWrap { flex:1; display:flex; align-items:center; justify-content:center; background:#0b0b0b; border-radius:8px; box-shadow:0 6px 20px rgba(0,0,0,0.7); padding:12px; }
+  canvas { background:#222; border-radius:6px; }
+  #hud { width:320px; display:flex; flex-direction:column; gap:8px; }
+  .panel { background:#151515; padding:10px; border-radius:8px; box-shadow:inset 0 1px 0 rgba(255,255,255,0.02); }
+  .big { font-size:1.2rem; font-weight:600; }
+  button { width:100%; padding:10px; margin-top:6px; border-radius:6px; border:none; background:#2a2a2a; color:#fff; cursor:pointer; }
+  .row { display:flex; gap:8px; }
+  .smallBtn { flex:1; padding:8px; }
+  .bar { height:18px; background:#222; border-radius:6px; overflow:hidden; }
+  .bar > i { display:block; height:100%; background:linear-gradient(90deg,#ffb86b,#ff6b6b); width:0%; }
+  .cameraList { display:flex; gap:6px; flex-wrap:wrap; margin-top:8px; }
+  .camera { padding:6px 8px; border-radius:6px; background:#222; cursor:pointer; }
+  .footer { margin-top:auto; font-size:0.9rem; opacity:0.85; }
+  .status { margin-top:6px; font-weight:700; }
+</style>
+</head>
+<body>
+<div id="game">
+  <div id="canvasWrap" class="panel">
+    <canvas id="screen" width="680" height="420"></canvas>
+  </div>
+
+  <div id="hud">
+    <div class="panel">
+      <div class="big">Night: <span id="timeLabel">12:00 AM</span></div>
+      <div style="margin-top:8px">Power</div>
+      <div class="bar"><i id="powerFill"></i></div>
+      <div style="display:flex; gap:8px; margin-top:8px">
+        <div style="flex:1">Left Door: <span id="leftDoorState">Open</span></div>
+        <div style="flex:1">Right Door: <span id="rightDoorState">Open</span></div>
+      </div>
+      <div class="status" id="gameMsg">Status: Playing</div>
+    </div>
+
+    <div class="panel">
+      <div style="font-weight:700">Controls</div>
+      <div style="margin-top:6px">C: Cycle Cameras • F: Flashlight • A/D: Toggle Left/Right Doors • M: Mask • R: Restart</div>
+      <div class="cameraList" id="cameraList"></div>
+    </div>
+
+    <div class="panel">
+      <div style="font-weight:700">Actions</div>
+      <div class="row" style="margin-top:8px">
+        <button id="btnCamera" class="smallBtn">Cycle Camera (C)</button>
+        <button id="btnFlash" class="smallBtn">Flashlight (F)</button>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <button id="btnLeftDoor" class="smallBtn">Left Door (A)</button>
+        <button id="btnMask" class="smallBtn">Mask (M)</button>
+        <button id="btnRightDoor" class="smallBtn">Right Door (D)</button>
+      </div>
+      <button id="btnRestart">Restart (R)</button>
+    </div>
+
+    <div class="panel footer">Prototype: replace shapes with sprites, tweak speeds/power drains in the script.</div>
+  </div>
+</div>
+
+<script>
+/*
+  Simple FNAF2-like prototype
+  - Canvas rendering
+  - One animatronic with simple AI
+  - Cameras, doors, flashlight, mask, power system
+  - Single-file for easy experimentation
+*/
+
+// ---- Configurable parameters ----
+const CONFIG = {
+  nightLengthSeconds: 90,       // how long night lasts (short for prototype)
+  powerMax: 100,
+  powerDrainPerSecond: 0.6,     // passive drain
+  powerDrainCamera: 0.25,       // per second while on camera
+  powerDrainDoor: 1.2,          // per second while door is closed
+  powerDrainFlash: 8,           // per flash (instant)
+  powerDrainMask: 0.5,          // per second while mask active
+  animMoveInterval: 3000,       // ms between movement attempts
+  animApproachSteps: 6,         // positions from stage (6) -> player (0)
+  cameraPauseChance: 0.9,       // how effectively looking at camera pauses anim
+};
+
+// ---- State ----
+let canvas = document.getElementById('screen');
+let ctx = canvas.getContext('2d');
+let lastTime = performance.now();
+let elapsedNightMs = 0;
+let playing = true;
+let power = CONFIG.powerMax;
+
+let leftDoorClosed = false;
+let rightDoorClosed = false;
+let flashlightCooldown = 0;
+let maskActive = false;
+let cameraIndex = 0;
+const cameras = [
+  {id:0, name:"Main Stage"},
+  {id:1, name:"Hallway"},
+  {id:2, name:"West Hall"},
+  {id:3, name:"East Hall"},
+  {id:4, name:"Supply Room"},
+];
+
+const ui = {
+  timeLabel: document.getElementById('timeLabel'),
+  powerFill: document.getElementById('powerFill'),
+  leftDoorState: document.getElementById('leftDoorState'),
+  rightDoorState: document.getElementById('rightDoorState'),
+  cameraList: document.getElementById('cameraList'),
+  gameMsg: document.getElementById('gameMsg'),
+};
+
+// Simple animatronic object
+let anim = {
+  name: "ToyBot",
+  position: CONFIG.animApproachSteps, // start at stage (furthest)
+  lastMove: performance.now(),
+  atDoor: false,
+  jumpscared: false,
+};
+
+// ---- Helpers ----
+function setMsg(s) { ui.gameMsg.textContent = 'Status: ' + s; }
+function percent(p) { return Math.max(0, Math.min(100, p)); }
+
+function updateUI() {
+  // Time label (compute hour from elapsedNightMs)
+  let total = CONFIG.nightLengthSeconds * 1000;
+  let remaining = Math.max(0, total - elapsedNightMs);
+  let progress = (1 - remaining / total);
+  // convert to hours 12AM..6AM
+  let hourProgress = progress * 6; // 0..6
+  let displayHour = 12 + Math.floor(hourProgress);
+  let displayMin = Math.floor((hourProgress % 1) * 60);
+  ui.timeLabel.textContent = `${displayHour}:${String(displayMin).padStart(2,'0')} AM`;
+  // power bar
+  ui.powerFill.style.width = percent(power) + '%';
+  ui.leftDoorState.textContent = leftDoorClosed ? 'Closed' : 'Open';
+  ui.rightDoorState.textContent = rightDoorClosed ? 'Closed' : 'Open';
+}
+
+// ---- Input handlers ----
+function cycleCamera() {
+  cameraIndex = (cameraIndex + 1) % cameras.length;
+}
+function toggleLeftDoor() { leftDoorClosed = !leftDoorClosed; }
+function toggleRightDoor() { rightDoorClosed = !rightDoorClosed; }
+function useFlashlight() {
+  if (power >= CONFIG.powerDrainFlash && flashlightCooldown <= 0) {
+    power -= CONFIG.powerDrainFlash;
+    flashlightCooldown = 1.0; // seconds cooldown
+    // if anim in hallway near player, retreat one step
+    if (anim.position <= 2 && anim.position > 0 && !doorsBlockAnim()) {
+      anim.position = Math.min(CONFIG.animApproachSteps, anim.position + 1);
+      setMsg('Flashlight used — animatronic pushed back');
+    } else {
+      setMsg('Flashlight used');
+    }
+  } else {
+    setMsg('Not enough power for flashlight');
+  }
+}
+function toggleMask() {
+  maskActive = !maskActive;
+  setMsg(maskActive ? 'Mask on' : 'Mask off');
+}
+function restartGame() {
+  playing = true;
+  elapsedNightMs = 0;
+  power = CONFIG.powerMax;
+  leftDoorClosed = rightDoorClosed = false;
+  maskActive = false;
+  flashlightCooldown = 0;
+  anim.position = CONFIG.animApproachSteps;
+  anim.jumpscared = false;
+  setMsg('Playing');
+}
+
+// door blocks anim if closed on correct side. For this prototype, anim approaches from middle and can attack either side when at position 0
+function doorsBlockAnim() {
+  // if anim at door on left side (we randomize side based on position parity)
+  let side = (anim.position % 2 === 0) ? 'left' : 'right';
+  return (side === 'left' && leftDoorClosed) || (side === 'right' && rightDoorClosed);
+}
+
+// ---- Animatronic AI ----
+function tryMoveAnim(now) {
+  if (now - anim.lastMove < CONFIG.animMoveInterval) return;
+  anim.lastMove = now;
+
+  // if anim already at player, do nothing
+  if (anim.position <= 0) {
+    anim.atDoor = true;
+    // check if door closed or mask active
+    if (doorsBlockAnim()) {
+      // blocked by door
+      setMsg('Animatronic is blocked by a door.');
+      // optional: anim moves away a bit
+      anim.position = 1;
+      return;
+    }
+    if (maskActive) {
+      // mask fools them and they back off
+      anim.position = Math.min(CONFIG.animApproachSteps, anim.position + 2);
+      setMsg('Mask fooled the animatronic!');
+      return;
+    }
+    // if no door and no mask -> jumpscare
+    doJumpscare();
+    return;
+  }
+
+  // If player is watching cameras and it's the hallway camera, reduce chance to move
+  let watching = cameras[cameraIndex].name.toLowerCase().includes('hall') || cameras[cameraIndex].name.toLowerCase().includes('stage');
+  if (watching && Math.random() < CONFIG.cameraPauseChance) {
+    setMsg('Watching camera slowed the animatronic.');
+    return;
+  }
+
+  // Normal movement: move one step closer
+  anim.position = Math.max(0, anim.position - 1);
+  setMsg('Animatronic moved closer! Position: ' + anim.position);
+}
+
+// Jumpscare
+function doJumpscare() {
+  anim.jumpscared = true;
+  playing = false;
+  setMsg('JUMPSCARE! Game Over.');
+}
+
+// ---- Main loop ----
+function update(dt, now) {
+  if (!playing) return;
+
+  // advance night timer
+  elapsedNightMs += dt;
+  // power passive drain
+  power -= CONFIG.powerDrainPerSecond * (dt / 1000);
+
+  // drains for systems
+  if (cameraIndex !== 0) {
+    // when not on default camera (i.e., actively viewing a camera other than "Main Stage") we model camera drain
+    power -= CONFIG.powerDrainCamera * (dt / 1000);
+  }
+  if (leftDoorClosed) power -= CONFIG.powerDrainDoor * (dt / 1000);
+  if (rightDoorClosed) power -= CONFIG.powerDrainDoor * (dt / 1000);
+  if (maskActive) power -= CONFIG.powerDrainMask * (dt / 1000);
+
+  // flashlight cooldown
+  if (flashlightCooldown > 0) flashlightCooldown -= dt / 1000;
+
+  // clamp power
+  power = Math.max(0, power);
+
+  // anim movement attempts
+  tryMoveAnim(now);
+
+  // if power runs out: disable doors/flashlight/camera penalty simulated as higher chance to move faster
+  if (power <= 0) {
+    // faster movement penalty
+    if (Math.random() < 0.4) {
+      anim.position = Math.max(0, anim.position - 1);
+    }
+    setMsg('Power out! Systems failing.');
+  }
+
+  // win condition
+  if (elapsedNightMs >= CONFIG.nightLengthSeconds * 1000) {
+    playing = false;
+    setMsg('Survived the night! You win.');
+  }
+}
+
+function render() {
+  // clear
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  // background / room
+  ctx.fillStyle = '#0f1720';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  // Draw camera view box
+  ctx.fillStyle = '#111';
+  ctx.fillRect(16, 16, canvas.width - 32, canvas.height - 96);
+  ctx.strokeStyle = '#2a2a2a';
+  ctx.strokeRect(16, 16, canvas.width - 32, canvas.height - 96);
+
+  // Display camera name
+  ctx.fillStyle = '#99c3ff';
+  ctx.font = '18px system-ui';
+  ctx.fillText('Camera: ' + cameras[cameraIndex].name, 28, 42);
+
+  // Draw simple hallway and stage to visualize animatronic position
+  const areaX = 28, areaY = 64, areaW = canvas.width - 56, areaH = canvas.height - 160;
+  // Draw staged slots
+  const steps = CONFIG.animApproachSteps + 1;
+  const stepW = areaW / steps;
+  for (let i = 0; i < steps; i++) {
+    const x = areaX + i * stepW;
+    ctx.fillStyle = (i === anim.position ? '#2e2' : '#222');
+    ctx.fillRect(x + 6, areaY + 10, stepW - 12, areaH - 20);
+    ctx.strokeStyle = '#333';
+    ctx.strokeRect(x + 6, areaY + 10, stepW - 12, areaH - 20);
+  }
+
+  // Draw animatronic as circle in its step
+  const animX = areaX + anim.position * stepW + stepW/2;
+  const animY = areaY + areaH/2;
+  ctx.beginPath();
+  ctx.fillStyle = anim.jumpscared ? '#ff2b2b' : '#ffcc00';
+  ctx.arc(animX, animY, 28, 0, Math.PI*2);
+  ctx.fill();
+  ctx.fillStyle = '#111';
+  ctx.font = 'bold 14px system-ui';
+  ctx.fillText(anim.name, animX - 22, animY + 6);
+
+  // Draw doors at right/left of final step
+  const doorH = 80;
+  // left door
+  ctx.fillStyle = leftDoorClosed ? '#444' : '#2a2a2a';
+  ctx.fillRect(areaX - 28, areaY + (areaH - doorH) / 2, 24, doorH);
+  // right door
+  ctx.fillStyle = rightDoorClosed ? '#444' : '#2a2a2a';
+  ctx.fillRect(areaX + areaW + 4, areaY + (areaH - doorH) / 2, 24, doorH);
+
+  // Draw player view box (front)
+  ctx.fillStyle = '#0b0b0b';
+  ctx.fillRect(16, canvas.height - 104, canvas.width - 32, 72);
+  ctx.strokeStyle = '#333';
+  ctx.strokeRect(16, canvas.height - 104, canvas.width - 32, 72);
+
+  // Draw simple icons for flashlight and mask
+  ctx.fillStyle = '#fff';
+  ctx.font = '14px system-ui';
+  ctx.fillText('Flashlight: ' + (flashlightCooldown>0 ? 'Cooldown' : 'Ready') , 32, canvas.height - 74);
+  ctx.fillText('Mask: ' + (maskActive ? 'On' : 'Off'), 32, canvas.height - 52);
+
+  // Draw power meter small
+  ctx.fillStyle = '#fff';
+  ctx.fillText('Power: ' + Math.floor(power) + '%', canvas.width - 160, canvas.height - 74);
+
+  // Draw win/lose overlay if not playing
+  if (!playing) {
+    ctx.fillStyle = 'rgba(0,0,0,0.6)';
+    ctx.fillRect(0,0,canvas.width,canvas.height);
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 30px system-ui';
+    ctx.textAlign = 'center';
+    ctx.fillText(ui.gameMsg.textContent.replace('Status: ', ''), canvas.width/2, canvas.height/2);
+    ctx.textAlign = 'start';
+  }
+}
+
+// Main loop
+function loop(now) {
+  const dt = now - lastTime;
+  lastTime = now;
+  update(dt, now);
+  render();
+  updateUI();
+  requestAnimationFrame(loop);
+}
+
+// ---- UI wiring ----
+document.getElementById('btnCamera').onclick = () => { cycleCamera(); setMsg('Camera cycled'); };
+document.getElementById('btnFlash').onclick  = () => { useFlashlight(); };
+document.getElementById('btnLeftDoor').onclick = () => { toggleLeftDoor(); };
+document.getElementById('btnRightDoor').onclick = () => { toggleRightDoor(); };
+document.getElementById('btnMask').onclick = () => { toggleMask(); };
+document.getElementById('btnRestart').onclick = restartGame;
+
+// camera list clickable
+function rebuildCameraList() {
+  ui.cameraList.innerHTML = '';
+  cameras.forEach((c, i) => {
+    const b = document.createElement('div');
+    b.className = 'camera';
+    b.textContent = c.name + (cameraIndex===i ? ' ✓' : '');
+    b.onclick = () => { cameraIndex = i; setMsg('Switched to ' + c.name); };
+    ui.cameraList.appendChild(b);
+  });
+}
+rebuildCameraList();
+
+// keyboard shortcuts
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'c' || e.key === 'C') { cycleCamera(); setMsg('Camera cycled'); }
+  if (e.key === 'f' || e.key === 'F') { useFlashlight(); }
+  if (e.key === 'a' || e.key === 'A') { toggleLeftDoor(); }
+  if (e.key === 'd' || e.key === 'D') { toggleRightDoor(); }
+  if (e.key === 'm' || e.key === 'M') { toggleMask(); }
+  if (e.key === 'r' || e.key === 'R') { restartGame(); }
+  rebuildCameraList();
+});
+
+// start loop
+requestAnimationFrame((t) => { lastTime = t; loop(t); });
+
+</script>
+</body>
+</html>
